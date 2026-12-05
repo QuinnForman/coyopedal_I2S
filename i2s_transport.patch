@@ -1,0 +1,232 @@
+--- a/src/native/drivers/usb_audio.cpp	2026-12-05 14:09:24.556307895 -0700
++++ b/src/native/drivers/usb_audio.cpp	2026-12-05 14:09:51.724047587 -0700
+@@ -11,6 +11,8 @@
+ #include <cstring>
+ #include <type_traits>
+ 
++#include "driver/gpio.h"
++#include "driver/i2s_std.h"
+ #include "esp_cpu.h"
+ #include "esp_err.h"
+ #include "esp_heap_caps.h"
+@@ -2172,10 +2174,197 @@
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// I2S transport: PCM1808 ADC in, PCM5102A DAC out, replacing the USB host.
++//
++// The ESP32-S3 is the I2S master and generates MCLK, BCLK and WS for both
++// converters, so capture and playback share one clock and never drift against
++// each other. The task below does what the USB capture and playback callbacks
++// did: it pushes each captured block into input_ring, wakes stage A, and fills
++// the I2S transmit buffer from output_ring. Everything downstream of the rings
++// (stages A and B, the heartbeat, pause/resume, diagnostics) is unchanged.
++// ---------------------------------------------------------------------------
++constexpr bool kI2sTransport = true;
++constexpr gpio_num_t kI2sMclkPin = GPIO_NUM_4;
++constexpr gpio_num_t kI2sBclkPin = GPIO_NUM_5;
++constexpr gpio_num_t kI2sWsPin = GPIO_NUM_6;
++constexpr gpio_num_t kI2sDoutPin = GPIO_NUM_7; // to PCM5102A DIN
++constexpr gpio_num_t kI2sDinPin = GPIO_NUM_15; // from PCM1808 DOUT
++// The PCM1808 board is wired with the guitar on the right input, so the right
++// slot is the guitar. Set false to take the left slot.
++constexpr bool kI2sUseRightChannel = true;
++// Digital gain applied before the amp. 1.0 is unity. The converter delivers
++// 24 bits left-aligned in a 32-bit slot, so full scale is 2^31.
++constexpr float kI2sInputGain = 1.0F;
++constexpr std::size_t kI2sBlockFrames = COYOPEDAL_PEDAL_BLOCK_FRAMES;
++constexpr std::size_t kI2sDmaDescriptors = 3;
++// The DSP finishes a block a little after it was captured, so the output ring
++// has to be primed with some silence before playback starts consuming it. Two
++// blocks is the starting point; the audio: heartbeat's silence= counter says
++// whether it is enough. Lower it for less latency, raise it if silence= climbs.
++constexpr std::size_t kI2sOutputPrimeFrames = 2U * kI2sBlockFrames;
++constexpr std::size_t kI2sOutputHighWaterFrames = kI2sOutputPrimeFrames + 2U * kI2sBlockFrames;
++static_assert(kI2sOutputHighWaterFrames < kOutputRingFrames);
++
++i2s_chan_handle_t i2s_tx_handle{};
++i2s_chan_handle_t i2s_rx_handle{};
++alignas(16) std::int32_t i2s_rx_words[kI2sBlockFrames * 2U]{};
++alignas(16) std::uint64_t i2s_tx_frames[kI2sBlockFrames]{};
++
++esp_err_t i2s_transport_init() noexcept {
++    i2s_chan_config_t channel_config = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
++    channel_config.dma_desc_num = kI2sDmaDescriptors;
++    channel_config.dma_frame_num = kI2sBlockFrames;
++    esp_err_t result = i2s_new_channel(&channel_config, &i2s_tx_handle, &i2s_rx_handle);
++    if (result != ESP_OK) {
++        return result;
++    }
++    const i2s_std_clk_config_t clock = I2S_STD_CLK_DEFAULT_CONFIG(kSampleRate);
++    const i2s_std_slot_config_t slot =
++        I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO);
++    i2s_std_config_t config{};
++    config.clk_cfg = clock;
++    config.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256; // 12.288 MHz at 48 kHz
++    config.slot_cfg = slot;
++    config.gpio_cfg.mclk = kI2sMclkPin;
++    config.gpio_cfg.bclk = kI2sBclkPin;
++    config.gpio_cfg.ws = kI2sWsPin;
++    config.gpio_cfg.dout = kI2sDoutPin;
++    config.gpio_cfg.din = kI2sDinPin;
++    result = i2s_channel_init_std_mode(i2s_tx_handle, &config);
++    if (result == ESP_OK) {
++        result = i2s_channel_init_std_mode(i2s_rx_handle, &config);
++    }
++    if (result == ESP_OK) {
++        result = i2s_channel_enable(i2s_tx_handle);
++    }
++    if (result == ESP_OK) {
++        result = i2s_channel_enable(i2s_rx_handle);
++    }
++    return result;
++}
++
++// Created on the USB core: the I2S interrupt is allocated on the core that
++// initialises the channel, and core 0 has the headroom now that no USB client
++// runs there. Priority 20 keeps it above stage A, so a captured block is
++// handed over promptly.
++void i2s_task(void*) noexcept {
++    const esp_err_t init_result = i2s_transport_init();
++    if (init_result != ESP_OK) {
++        ESP_LOGE(kTag, "I2S init failed: %s", esp_err_to_name(init_result));
++        vTaskDelete(nullptr);
++        return;
++    }
++    ESP_LOGI(kTag, "I2S running: MCLK=%d BCLK=%d WS=%d DOUT=%d DIN=%d, 48 kHz, %s input",
++             static_cast<int>(kI2sMclkPin), static_cast<int>(kI2sBclkPin),
++             static_cast<int>(kI2sWsPin), static_cast<int>(kI2sDoutPin),
++             static_cast<int>(kI2sDinPin), kI2sUseRightChannel ? "right" : "left");
++    connected.store(true, std::memory_order_relaxed);
++    coyopedal_ui_set_usb(COYOPEDAL_UI_USB_STREAMING);
++    s3_v1_ui_wake();
++
++    constexpr float kScale = kI2sInputGain / 2147483648.0F;
++    std::array<float, kI2sBlockFrames> samples;
++    bool output_primed = false;
++    bool logged_error = false;
++    while (true) {
++        std::size_t bytes = 0U;
++        const esp_err_t read_result =
++            i2s_channel_read(i2s_rx_handle, i2s_rx_words, sizeof i2s_rx_words, &bytes, 100U);
++        if (read_result != ESP_OK || bytes != sizeof i2s_rx_words) {
++            ++transfer_errors;
++            if (!logged_error) {
++                logged_error = true;
++                ESP_LOGW(kTag, "I2S read: %s, %u of %u bytes", esp_err_to_name(read_result),
++                         static_cast<unsigned>(bytes),
++                         static_cast<unsigned>(sizeof i2s_rx_words));
++            }
++            continue;
++        }
++        const bool paused = model_load_pause.load(std::memory_order_acquire);
++        const bool account_audio = !paused && diagnostic_accounting_active();
++
++        // Capture: one channel of the stereo pair, as float.
++        const bool levels = capture_output_levels.load(std::memory_order_relaxed);
++        float peak_left = 0.0F;
++        float peak_right = 0.0F;
++        for (std::size_t frame = 0; frame < kI2sBlockFrames; ++frame) {
++            const std::int32_t left = i2s_rx_words[2U * frame];
++            const std::int32_t right = i2s_rx_words[2U * frame + 1U];
++            samples[frame] = static_cast<float>(kI2sUseRightChannel ? right : left) * kScale;
++            if (levels) {
++                peak_left = std::max(peak_left, std::fabs(static_cast<float>(left)));
++                peak_right = std::max(peak_right, std::fabs(static_cast<float>(right)));
++            }
++        }
++        if (levels) {
++            record_peak(input_channel_peak_bits[0], peak_left * (1.0F / 2147483648.0F));
++            record_peak(input_channel_peak_bits[1], peak_right * (1.0F / 2147483648.0F));
++        }
++        if (!paused) {
++            std::size_t after = 0U;
++            const std::size_t pushed =
++                input_ring.push_some(samples.data(), kI2sBlockFrames, &after);
++            if (account_audio) {
++                captured_frames += kI2sBlockFrames;
++                if (pushed != kI2sBlockFrames) {
++                    input_dropped_frames.fetch_add(
++                        static_cast<std::uint32_t>(kI2sBlockFrames - pushed),
++                        std::memory_order_relaxed);
++                }
++            }
++            if (pushed != 0U && after >= kI2sBlockFrames) {
++                xTaskNotifyGive(stage_a_handle);
++            }
++        }
++
++        // Playback: the ring already holds final stereo words, PCM16 in the
++        // upper half of each little-endian 32-bit slot, left word first. That
++        // is exactly the 32-bit I2S frame the DAC expects.
++        const std::size_t available = output_ring.available();
++        if (paused) {
++            output_primed = false;
++        } else if (!output_primed && available >= kI2sOutputPrimeFrames) {
++            output_primed = true;
++        }
++        if (output_primed && available > kI2sOutputHighWaterFrames) {
++            // Shed a backlog left by a stall in one step.
++            const std::size_t discarded =
++                output_ring.discard(available - kI2sOutputPrimeFrames);
++            if (account_audio) {
++                trimmed_frames += discarded;
++            }
++        }
++        bool real_audio = false;
++        if (output_primed && output_ring.pop_block(i2s_tx_frames, kI2sBlockFrames)) {
++            real_audio = true;
++        } else {
++            // Underrun, pause or priming: play silence and refill to the prime
++            // level before consuming again, so one late block cannot leave the
++            // ring permanently one block behind.
++            std::memset(i2s_tx_frames, 0, sizeof i2s_tx_frames);
++            output_primed = false;
++        }
++        std::size_t written = 0U;
++        const esp_err_t write_result =
++            i2s_channel_write(i2s_tx_handle, i2s_tx_frames, sizeof i2s_tx_frames, &written, 100U);
++        if (write_result != ESP_OK || written != sizeof i2s_tx_frames) {
++            ++transfer_errors;
++        }
++        if (account_audio) {
++            played_frames += kI2sBlockFrames;
++            if (!real_audio) {
++                silent_frames += kI2sBlockFrames;
++            }
++        }
++    }
++}
++
+ } // namespace
+ 
+ bool usb_audio_host_installed() {
+-    return usb_host_installed.load(std::memory_order_acquire);
++    // No USB host in the I2S build: report ready so nothing waits for one.
++    return kI2sTransport || usb_host_installed.load(std::memory_order_acquire);
+ }
+ 
+ // Model replacement is task-owned and holds this recursive mutex. A remote
+@@ -2554,6 +2743,21 @@
+         task_failed("NAM stage B");
+         return;
+     }
++    if (kI2sTransport) {
++        // I2S build: no USB host, client or setup task. The heartbeat is the
++        // same one the USB build runs.
++        if (xTaskCreatePinnedToCoreWithCaps(audio_heartbeat_task, "usb_beat", 3072, nullptr,
++                                            kStatsPriority, nullptr, kUsbCore,
++                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
++            task_failed("audio heartbeat");
++        }
++        if (xTaskCreatePinnedToCoreWithCaps(i2s_task, "i2s_audio", 4096, nullptr, kUsbPriority,
++                                            nullptr, kUsbCore,
++                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
++            task_failed("I2S audio");
++        }
++        return;
++    }
+     if (xTaskCreatePinnedToCoreWithCaps(client_task, "usb_client", 6144, nullptr, kUsbPriority,
+                                         &client_task_handle, kUsbCore,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
